@@ -1,0 +1,338 @@
+package com.fampay.detector;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.ServiceInfo;
+import android.os.Build;
+import android.os.Bundle;
+import android.service.notification.NotificationListenerService;
+import android.service.notification.StatusBarNotification;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.LinkedHashSet;
+import java.util.Random;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+public class FamPayListener extends NotificationListenerService {
+
+    public static final String PREFS_NAME = "FamPayMasterPrefs";
+    public static final String ACTION_UI_UPDATE = "FAMPAY_MASTER_UI_UPDATE";
+    private static final String CHANNEL_ID = "fampay_listener_channel";
+
+    private static final Object QUEUE_LOCK = new Object();
+    private static final LinkedHashSet<String> RECENT_KEYS = new LinkedHashSet<>();
+    private static final ExecutorService WORKER = Executors.newSingleThreadExecutor();
+    private static volatile boolean isWorkerRunning = false;
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        startForegroundGuard();
+        triggerQueueWorker(getApplicationContext());
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        startForegroundGuard();
+        triggerQueueWorker(getApplicationContext());
+        return Service.START_STICKY;
+    }
+
+    @Override
+    public void onListenerConnected() {
+        super.onListenerConnected();
+        broadcastLog(getApplicationContext(), "System: FamPay Listener Connected & Ready");
+        triggerQueueWorker(getApplicationContext());
+    }
+
+    private void startForegroundGuard() {
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm != null) {
+                NotificationChannel channel = new NotificationChannel(
+                        CHANNEL_ID,
+                        "FamPay Payment Detector",
+                        NotificationManager.IMPORTANCE_LOW
+                );
+                channel.setShowBadge(false);
+                nm.createNotificationChannel(channel);
+            }
+
+            Notification.Builder builder = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                    ? new Notification.Builder(this, CHANNEL_ID)
+                    : new Notification.Builder(this);
+
+            Notification notif = builder
+                    .setContentTitle("FamPay Auto-Detector Active")
+                    .setContentText("Monitoring incoming UPI payments in real-time")
+                    .setSmallIcon(android.R.drawable.stat_notify_sync)
+                    .setOngoing(true)
+                    .build();
+
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(1001, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+            } else {
+                startForeground(1001, notif);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    @Override
+    public void onNotificationPosted(StatusBarNotification sbn) {
+        if (sbn == null) return;
+
+        String pkg = sbn.getPackageName();
+        if (pkg == null || !pkg.toLowerCase().contains("fampay")) {
+            return;
+        }
+
+        Notification notification = sbn.getNotification();
+        if (notification == null || notification.extras == null) return;
+
+        Bundle extras = notification.extras;
+        String title = safeStr(extras.getCharSequence(Notification.EXTRA_TITLE));
+        String text = safeStr(extras.getCharSequence(Notification.EXTRA_TEXT));
+        String bigText = safeStr(extras.getCharSequence(Notification.EXTRA_BIG_TEXT));
+
+        String combined = (title + " " + text + " " + bigText).trim();
+        if (combined.isEmpty()) return;
+
+        String lower = combined.toLowerCase();
+        if (!lower.contains("received") && !lower.contains("credited") && !lower.contains("paid you")) {
+            return;
+        }
+
+        String uniqueKey = sbn.getKey() + "_" + sbn.getPostTime();
+        synchronized (RECENT_KEYS) {
+            if (RECENT_KEYS.contains(uniqueKey)) {
+                return;
+            }
+            RECENT_KEYS.add(uniqueKey);
+            if (RECENT_KEYS.size() > 80) {
+                String oldest = RECENT_KEYS.iterator().next();
+                RECENT_KEYS.remove(oldest);
+            }
+        }
+
+        String amount = extractAmount(combined);
+        if (amount.equals("0")) return;
+
+        String sender = extractSender(text.isEmpty() ? combined : text);
+        enqueuePayment(getApplicationContext(), amount, sender, combined, sbn.getPostTime());
+    }
+
+    public static void enqueuePayment(Context ctx, String amount, String sender, String rawText, long timestamp) {
+        try {
+            String eventId = "FP_" + timestamp + "_" + (1000 + new Random().nextInt(9000));
+            JSONObject item = new JSONObject();
+            item.put("event_id", eventId);
+            item.put("amount", amount);
+            item.put("sender", sender);
+            item.put("raw_text", rawText);
+            item.put("timestamp", timestamp);
+
+            synchronized (QUEUE_LOCK) {
+                SharedPreferences prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                JSONArray queue = new JSONArray(prefs.getString("pending_queue", "[]"));
+                queue.put(item);
+
+                int totalCaught = prefs.getInt("stat_caught", 0) + 1;
+                prefs.edit()
+                        .putString("pending_queue", queue.toString())
+                        .putInt("stat_caught", totalCaught)
+                        .apply();
+            }
+
+            broadcastLog(ctx, "CAUGHT ₹" + amount + " from " + sender + " [" + eventId + "]");
+            triggerQueueWorker(ctx);
+        } catch (Exception e) {
+            broadcastLog(ctx, "Queue Error: " + e.getMessage());
+        }
+    }
+
+    public static void triggerQueueWorker(final Context appCtx) {
+        if (isWorkerRunning) return;
+        isWorkerRunning = true;
+
+        WORKER.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    while (true) {
+                        JSONObject headItem = null;
+                        int qSize = 0;
+
+                        synchronized (QUEUE_LOCK) {
+                            SharedPreferences prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                            JSONArray queue = new JSONArray(prefs.getString("pending_queue", "[]"));
+                            qSize = queue.length();
+                            if (qSize > 0) {
+                                headItem = queue.getJSONObject(0);
+                            }
+                        }
+
+                        if (headItem == null) {
+                            break;
+                        }
+
+                        SharedPreferences prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                        String webhookUrl = prefs.getString("webhook_url", "").trim();
+                        String secretKey = prefs.getString("secret_key", "").trim();
+
+                        if (webhookUrl.isEmpty()) {
+                            broadcastLog(appCtx, "Paused: Webhook URL khali hai (Queue: " + qSize + ")");
+                            break;
+                        }
+
+                        boolean delivered = postToServer(appCtx, webhookUrl, secretKey, headItem);
+
+                        if (delivered) {
+                            synchronized (QUEUE_LOCK) {
+                                JSONArray queue = new JSONArray(prefs.getString("pending_queue", "[]"));
+                                JSONArray updated = new JSONArray();
+                                String deliveredId = headItem.optString("event_id");
+
+                                for (int i = 0; i < queue.length(); i++) {
+                                    JSONObject obj = queue.getJSONObject(i);
+                                    if (!deliveredId.equals(obj.optString("event_id"))) {
+                                        updated.put(obj);
+                                    }
+                                }
+
+                                int totalSynced = prefs.getInt("stat_synced", 0) + 1;
+                                prefs.edit()
+                                        .putString("pending_queue", updated.toString())
+                                        .putInt("stat_synced", totalSynced)
+                                        .apply();
+                            }
+                            broadcastStatsOnly(appCtx);
+                        } else {
+                            broadcastLog(appCtx, "Retrying in 3s... (Pending: " + qSize + ")");
+                            try {
+                                Thread.sleep(3000);
+                            } catch (InterruptedException ie) {
+                                break;
+                            }
+                        }
+                    }
+                } catch (Exception e) {
+                    broadcastLog(appCtx, "Worker Error: " + e.getMessage());
+                } finally {
+                    isWorkerRunning = false;
+                }
+            }
+        });
+    }
+
+    private static boolean postToServer(Context ctx, String webhookUrl, String secretKey, JSONObject item) {
+        HttpURLConnection conn = null;
+        try {
+            JSONObject payload = new JSONObject();
+            payload.put("event_id", item.optString("event_id"));
+            payload.put("secret_key", secretKey);
+            payload.put("amount", item.optString("amount"));
+            payload.put("sender", item.optString("sender"));
+            payload.put("raw_text", item.optString("raw_text"));
+            payload.put("timestamp", item.optLong("timestamp"));
+
+            URL url = new URL(webhookUrl);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setConnectTimeout(10000);
+            conn.setReadTimeout(10000);
+            conn.setDoOutput(true);
+
+            OutputStream os = conn.getOutputStream();
+            os.write(payload.toString().getBytes("UTF-8"));
+            os.flush();
+            os.close();
+
+            int code = conn.getResponseCode();
+            BufferedReader br = new BufferedReader(new InputStreamReader(
+                    code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream()
+            ));
+            StringBuilder resp = new StringBuilder();
+            String line;
+            while ((line = br.readLine()) != null) {
+                resp.append(line);
+            }
+            br.close();
+
+            if (code >= 200 && code < 300) {
+                broadcastLog(ctx, "SYNCED ₹" + item.optString("amount") + " -> " + resp.toString());
+                return true;
+            } else {
+                broadcastLog(ctx, "Server HTTP " + code + ": " + resp.toString());
+                return false;
+            }
+        } catch (Exception e) {
+            broadcastLog(ctx, "Net Error: " + e.getMessage());
+            return false;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static String safeStr(CharSequence cs) {
+        return cs != null ? cs.toString().trim() : "";
+    }
+
+    private static String extractAmount(String input) {
+        Pattern p = Pattern.compile("(?:₹|Rs\\.?|INR)\\s*([0-9,]+(?:\\.[0-9]{1,2})?)", Pattern.CASE_INSENSITIVE);
+        Matcher m = p.matcher(input);
+        if (m.find()) {
+            return m.group(1).replace(",", "");
+        }
+        Pattern p2 = Pattern.compile("received\\s+([0-9,]+(?:\\.[0-9]{1,2})?)", Pattern.CASE_INSENSITIVE);
+        Matcher m2 = p2.matcher(input);
+        if (m2.find()) {
+            return m2.group(1).replace(",", "");
+        }
+        return "0";
+    }
+
+    private static String extractSender(String input) {
+        Pattern p1 = Pattern.compile("from\\s+([A-Za-z0-9 ._-]+)", Pattern.CASE_INSENSITIVE);
+        Matcher m1 = p1.matcher(input);
+        if (m1.find()) {
+            return m1.group(1).trim();
+        }
+        Pattern p2 = Pattern.compile("^([A-Za-z0-9 ._-]+?)\\s+paid\\s+you", Pattern.CASE_INSENSITIVE);
+        Matcher m2 = p2.matcher(input);
+        if (m2.find()) {
+            return m2.group(1).trim();
+        }
+        return "Unknown";
+    }
+
+    private static void broadcastLog(Context ctx, String msg) {
+        Intent i = new Intent(ACTION_UI_UPDATE);
+        i.setPackage(ctx.getPackageName());
+        i.putExtra("log_msg", msg);
+        ctx.sendBroadcast(i);
+    }
+
+    private static void broadcastStatsOnly(Context ctx) {
+        Intent i = new Intent(ACTION_UI_UPDATE);
+        i.setPackage(ctx.getPackageName());
+        ctx.sendBroadcast(i);
+    }
+}
