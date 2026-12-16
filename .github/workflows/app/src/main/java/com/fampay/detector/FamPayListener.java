@@ -56,7 +56,7 @@ public class FamPayListener extends NotificationListenerService {
     @Override
     public void onListenerConnected() {
         super.onListenerConnected();
-        broadcastLog(getApplicationContext(), "System: FamApp Listener Connected & Ready");
+        broadcastLog(getApplicationContext(), "System: Notification Listener Connected");
         triggerQueueWorker(getApplicationContext());
     }
 
@@ -100,8 +100,8 @@ public class FamPayListener extends NotificationListenerService {
         String pkg = sbn.getPackageName();
         if (pkg == null) return;
 
-        String lowerPkg = pkg.toLowerCase();
-        if (!lowerPkg.contains("fampay") && !lowerPkg.contains("famapp")) {
+        // Khud ke app aur system UI notifications ignore karein
+        if (pkg.equals(getPackageName()) || pkg.equals("android") || pkg.equals("com.android.systemui")) {
             return;
         }
 
@@ -128,24 +128,40 @@ public class FamPayListener extends NotificationListenerService {
             }
         }
 
-        // FamApp ke sabhi payment formats match karega (#fampaid, sent ₹, received, credited, paid you)
+        String lowerPkg = pkg.toLowerCase();
         String lower = combined.toLowerCase();
-        boolean isPayment = lower.contains("fampaid")
+
+        boolean isFamPackage = lowerPkg.contains("fampay") || lowerPkg.contains("famapp") || lowerPkg.contains("trio");
+        boolean hasFamTag = lower.contains("fampaid");
+        boolean hasMoneySymbol = lower.contains("₹") || lower.contains("rs.") || lower.contains("rs ") || lower.contains("inr");
+
+        // Debug visibility: koi bhi paise wala notification aaye toh logs mein dikhayein
+        if (isFamPackage || hasFamTag || hasMoneySymbol) {
+            broadcastLog(getApplicationContext(), "Notif [" + pkg + "]: " + title + " | " + text);
+        } else {
+            return;
+        }
+
+        // Sirf FamApp/FamPay ya #fampaid wale incoming payment notifications hi process karein
+        if (!isFamPackage && !hasFamTag) {
+            return;
+        }
+
+        boolean isIncoming = hasFamTag
                 || lower.contains("received")
                 || lower.contains("credited")
                 || lower.contains("paid you")
                 || lower.contains("got ₹")
                 || lower.contains("got rs")
-                || (lower.contains("sent") && (lower.contains("₹") || lower.contains("rs") || lower.contains("inr")));
+                || (lower.contains("sent") && hasMoneySymbol);
 
-        if (!isPayment) {
-            broadcastLog(getApplicationContext(), "Ignored FamApp: " + title + " | " + text);
+        if (!isIncoming) {
             return;
         }
 
         String amount = extractAmount(combined);
         if (amount.equals("0")) {
-            broadcastLog(getApplicationContext(), "No Amount Found: " + combined);
+            broadcastLog(getApplicationContext(), "Amount extract nahi hua: " + combined);
             return;
         }
 
@@ -327,19 +343,16 @@ public class FamPayListener extends NotificationListenerService {
 
     private static String extractSender(String text, String combined) {
         String target = !text.isEmpty() ? text : combined;
-        // Pattern 1: "Archana Devi sent ₹2.95"
         Pattern p0 = Pattern.compile("^(.+?)\\s+sent\\s+(?:₹|Rs\\.?|INR)", Pattern.CASE_INSENSITIVE);
         Matcher m0 = p0.matcher(target);
         if (m0.find()) {
             return m0.group(1).trim();
         }
-        // Pattern 2: "You received ₹50.32 from Rahul"
         Pattern p1 = Pattern.compile("from\\s+([A-Za-z0-9 ._-]+)", Pattern.CASE_INSENSITIVE);
         Matcher m1 = p1.matcher(target);
         if (m1.find()) {
             return m1.group(1).trim();
         }
-        // Pattern 3: "Rahul paid you ₹50.32"
         Pattern p2 = Pattern.compile("^(.+?)\\s+paid\\s+you", Pattern.CASE_INSENSITIVE);
         Matcher m2 = p2.matcher(target);
         if (m2.find()) {
