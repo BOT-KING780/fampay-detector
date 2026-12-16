@@ -18,9 +18,11 @@ import android.service.notification.NotificationListenerService;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
+import android.widget.CompoundButton;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -42,7 +44,6 @@ public class MainActivity extends Activity {
             getWindow().setNavigationBarColor(0xFF090D16);
         }
 
-        // Android 13+ Foreground Notification visible rakhne ke liye runtime permission
         if (Build.VERSION.SDK_INT >= 33) {
             if (checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
                 requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 101);
@@ -71,6 +72,7 @@ public class MainActivity extends Activity {
         final int bgCard = 0xFF131B2E;
         final int strokeCard = 0xFF23304D;
 
+        // HEADER
         LinearLayout headerRow = new LinearLayout(this);
         headerRow.setOrientation(LinearLayout.HORIZONTAL);
         headerRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -79,9 +81,9 @@ public class MainActivity extends Activity {
         headerRow.setLayoutParams(headerLp);
 
         TextView titleTv = new TextView(this);
-        titleTv.setText("FamPay Detector");
+        titleTv.setText("UPI Multi-Detector");
         titleTv.setTextColor(0xFFF8FAFC);
-        titleTv.setTextSize(22);
+        titleTv.setTextSize(21);
         titleTv.setTypeface(null, Typeface.BOLD);
         titleTv.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1f));
         headerRow.addView(titleTv);
@@ -95,10 +97,11 @@ public class MainActivity extends Activity {
         headerRow.addView(statusBadge);
         container.addView(headerRow);
 
+        // STATS ROW
         LinearLayout statsRow = new LinearLayout(this);
         statsRow.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams statsLp = new LinearLayout.LayoutParams(-1, -2);
-        statsLp.bottomMargin = (int) (16 * dp);
+        statsLp.bottomMargin = (int) (14 * dp);
         statsRow.setLayoutParams(statsLp);
 
         statValues = new TextView[3];
@@ -140,6 +143,82 @@ public class MainActivity extends Activity {
         }
         container.addView(statsRow);
 
+        // ACTIVE APPS TOGGLE CARD (FamApp + super.money)
+        LinearLayout appsCard = new LinearLayout(this);
+        appsCard.setOrientation(LinearLayout.VERTICAL);
+        appsCard.setPadding((int) (16 * dp), (int) (14 * dp), (int) (16 * dp), (int) (14 * dp));
+        GradientDrawable appsBg = new GradientDrawable();
+        appsBg.setColor(bgCard);
+        appsBg.setCornerRadius(16 * dp);
+        appsBg.setStroke((int) (1 * dp), strokeCard);
+        appsCard.setBackground(appsBg);
+        LinearLayout.LayoutParams appsLp = new LinearLayout.LayoutParams(-1, -2);
+        appsLp.bottomMargin = (int) (14 * dp);
+        appsCard.setLayoutParams(appsLp);
+
+        TextView appsTitle = new TextView(this);
+        appsTitle.setText("MONITORED UPI APPS (2 ACTIVE)");
+        appsTitle.setTextColor(0xFF94A3B8);
+        appsTitle.setTextSize(11);
+        appsTitle.setTypeface(null, Typeface.BOLD);
+        appsTitle.setPadding(0, 0, 0, (int) (10 * dp));
+        appsCard.addView(appsTitle);
+
+        // Row 1: FamApp Switch
+        LinearLayout famRow = new LinearLayout(this);
+        famRow.setOrientation(LinearLayout.HORIZONTAL);
+        famRow.setGravity(Gravity.CENTER_VERTICAL);
+        famRow.setPadding(0, (int) (4 * dp), 0, (int) (8 * dp));
+
+        TextView famLbl = new TextView(this);
+        famLbl.setText("1. FamApp / FamPay (@fam)");
+        famLbl.setTextColor(0xFFF8FAFC);
+        famLbl.setTextSize(14);
+        famLbl.setTypeface(null, Typeface.BOLD);
+        famLbl.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1f));
+
+        Switch famSwitch = new Switch(this);
+        famSwitch.setChecked(prefs.getBoolean("enable_fampay", true));
+        famSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                prefs.edit().putBoolean("enable_fampay", isChecked).apply();
+                Toast.makeText(getApplicationContext(), "FamApp Detector: " + (isChecked ? "ON" : "OFF"), Toast.LENGTH_SHORT).show();
+            }
+        });
+        famRow.addView(famLbl);
+        famRow.addView(famSwitch);
+        appsCard.addView(famRow);
+
+        // Row 2: super.money Switch
+        LinearLayout superRow = new LinearLayout(this);
+        superRow.setOrientation(LinearLayout.HORIZONTAL);
+        superRow.setGravity(Gravity.CENTER_VERTICAL);
+        superRow.setPadding(0, (int) (6 * dp), 0, (int) (2 * dp));
+
+        TextView superLbl = new TextView(this);
+        superLbl.setText("2. super.money (Direct Bank)");
+        superLbl.setTextColor(0xFF38BDF8);
+        superLbl.setTextSize(14);
+        superLbl.setTypeface(null, Typeface.BOLD);
+        superLbl.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1f));
+
+        Switch superSwitch = new Switch(this);
+        superSwitch.setChecked(prefs.getBoolean("enable_supermoney", true));
+        superSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                prefs.edit().putBoolean("enable_supermoney", isChecked).apply();
+                Toast.makeText(getApplicationContext(), "super.money Detector: " + (isChecked ? "ON" : "OFF"), Toast.LENGTH_SHORT).show();
+            }
+        });
+        superRow.addView(superLbl);
+        superRow.addView(superSwitch);
+        appsCard.addView(superRow);
+
+        container.addView(appsCard);
+
+        // WEBHOOK CONFIG CARD
         LinearLayout configCard = new LinearLayout(this);
         configCard.setOrientation(LinearLayout.VERTICAL);
         configCard.setPadding((int) (16 * dp), (int) (16 * dp), (int) (16 * dp), (int) (16 * dp));
@@ -216,7 +295,7 @@ public class MainActivity extends Activity {
         saveBtn.setLayoutParams(saveLp);
 
         Button testBtn = new Button(this);
-        testBtn.setText("Test ₹50.32");
+        testBtn.setText("Test super.money");
         testBtn.setTextColor(0xFFF8FAFC);
         testBtn.setTextSize(13);
         testBtn.setTypeface(null, Typeface.BOLD);
@@ -233,6 +312,7 @@ public class MainActivity extends Activity {
         configCard.addView(btnRow1);
         container.addView(configCard);
 
+        // PERMISSIONS ROW
         LinearLayout permRow = new LinearLayout(this);
         permRow.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams permLp = new LinearLayout.LayoutParams(-1, -2);
@@ -271,6 +351,7 @@ public class MainActivity extends Activity {
         permRow.addView(batPermBtn);
         container.addView(permRow);
 
+        // LOGS CARD
         LinearLayout logCard = new LinearLayout(this);
         logCard.setOrientation(LinearLayout.VERTICAL);
         logCard.setPadding((int) (14 * dp), (int) (14 * dp), (int) (14 * dp), (int) (14 * dp));
@@ -304,7 +385,7 @@ public class MainActivity extends Activity {
         logCard.addView(logHeader);
 
         logFeedTv = new TextView(this);
-        logFeedTv.setText("Waiting for FamPay payment notifications...");
+        logFeedTv.setText("Waiting for FamApp & super.money notifications...");
         logFeedTv.setTextColor(0xFFCBD5E1);
         logFeedTv.setTextSize(12);
         logFeedTv.setTypeface(Typeface.MONOSPACE);
@@ -335,9 +416,10 @@ public class MainActivity extends Activity {
                         .apply();
                 FamPayListener.enqueuePayment(
                         getApplicationContext(),
+                        "super.money",
                         "50.32",
                         "TestUser",
-                        "You got #fampaid TestUser sent ₹50.32",
+                        "₹50.32 received from TestUser Deposited in your Canara bank",
                         System.currentTimeMillis()
                 );
             }
@@ -398,7 +480,7 @@ public class MainActivity extends Activity {
             }
             String savedLogs = prefs.getString("saved_logs", "");
             if (logFeedTv != null) {
-                logFeedTv.setText(savedLogs.isEmpty() ? "Waiting for FamPay payment notifications..." : savedLogs);
+                logFeedTv.setText(savedLogs.isEmpty() ? "Waiting for FamApp & super.money notifications..." : savedLogs);
             }
         } catch (Exception ignored) {
         }
