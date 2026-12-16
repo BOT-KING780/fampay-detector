@@ -4,12 +4,15 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.Service;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.PowerManager;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
 
@@ -21,7 +24,10 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.text.SimpleDateFormat;
+import java.util.Date;
 import java.util.LinkedHashSet;
+import java.util.Locale;
 import java.util.Random;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -35,6 +41,7 @@ public class FamPayListener extends NotificationListenerService {
     private static final String CHANNEL_ID = "fampay_listener_channel";
 
     private static final Object QUEUE_LOCK = new Object();
+    private static final Object LOG_LOCK = new Object();
     private static final LinkedHashSet<String> RECENT_KEYS = new LinkedHashSet<>();
     private static final ExecutorService WORKER = Executors.newSingleThreadExecutor();
     private static volatile boolean isWorkerRunning = false;
@@ -60,6 +67,18 @@ public class FamPayListener extends NotificationListenerService {
         triggerQueueWorker(getApplicationContext());
     }
 
+    @Override
+    public void onListenerDisconnected() {
+        super.onListenerDisconnected();
+        broadcastLog(getApplicationContext(), "System: Listener Disconnected -> Auto Rebinding...");
+        if (Build.VERSION.SDK_INT >= 24) {
+            try {
+                requestRebind(new ComponentName(this, FamPayListener.class));
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
     private void startForegroundGuard() {
         try {
             NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
@@ -79,13 +98,13 @@ public class FamPayListener extends NotificationListenerService {
 
             Notification notif = builder
                     .setContentTitle("FamPay Auto-Detector Active")
-                    .setContentText("Monitoring incoming UPI payments in real-time")
+                    .setContentText("24/7 Background UPI Listener Running")
                     .setSmallIcon(android.R.drawable.stat_notify_sync)
                     .setOngoing(true)
                     .build();
 
             if (Build.VERSION.SDK_INT >= 34) {
-                startForeground(1001, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+                startForeground(1001, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
             } else {
                 startForeground(1001, notif);
             }
@@ -100,7 +119,6 @@ public class FamPayListener extends NotificationListenerService {
         String pkg = sbn.getPackageName();
         if (pkg == null) return;
 
-        // Khud ke app aur system UI notifications ignore karein
         if (pkg.equals(getPackageName()) || pkg.equals("android") || pkg.equals("com.android.systemui")) {
             return;
         }
@@ -135,14 +153,6 @@ public class FamPayListener extends NotificationListenerService {
         boolean hasFamTag = lower.contains("fampaid");
         boolean hasMoneySymbol = lower.contains("₹") || lower.contains("rs.") || lower.contains("rs ") || lower.contains("inr");
 
-        // Debug visibility: koi bhi paise wala notification aaye toh logs mein dikhayein
-        if (isFamPackage || hasFamTag || hasMoneySymbol) {
-            broadcastLog(getApplicationContext(), "Notif [" + pkg + "]: " + title + " | " + text);
-        } else {
-            return;
-        }
-
-        // Sirf FamApp/FamPay ya #fampaid wale incoming payment notifications hi process karein
         if (!isFamPackage && !hasFamTag) {
             return;
         }
@@ -161,7 +171,7 @@ public class FamPayListener extends NotificationListenerService {
 
         String amount = extractAmount(combined);
         if (amount.equals("0")) {
-            broadcastLog(getApplicationContext(), "Amount extract nahi hua: " + combined);
+            broadcastLog(getApplicationContext(), "No Amount Found: " + combined);
             return;
         }
 
@@ -170,6 +180,7 @@ public class FamPayListener extends NotificationListenerService {
     }
 
     public static void enqueuePayment(Context ctx, String amount, String sender, String rawText, long timestamp) {
+        PowerManager.WakeLock tempLock = acquireCpuWakeLock(ctx, 15000L);
         try {
             String eventId = "FP_" + timestamp + "_" + (1000 + new Random().nextInt(9000));
             JSONObject item = new JSONObject();
@@ -195,6 +206,8 @@ public class FamPayListener extends NotificationListenerService {
             triggerQueueWorker(ctx);
         } catch (Exception e) {
             broadcastLog(ctx, "Queue Error: " + e.getMessage());
+        } finally {
+            releaseCpuWakeLock(tempLock);
         }
     }
 
@@ -205,6 +218,8 @@ public class FamPayListener extends NotificationListenerService {
         WORKER.execute(new Runnable() {
             @Override
             public void run() {
+                PowerManager.WakeLock workerLock = acquireCpuWakeLock(appCtx, 35000L);
+                WifiManager.WifiLock wifiLock = acquireWifiLock(appCtx);
                 try {
                     while (true) {
                         JSONObject headItem = null;
@@ -267,9 +282,57 @@ public class FamPayListener extends NotificationListenerService {
                     broadcastLog(appCtx, "Worker Error: " + e.getMessage());
                 } finally {
                     isWorkerRunning = false;
+                    releaseWifiLock(wifiLock);
+                    releaseCpuWakeLock(workerLock);
                 }
             }
         });
+    }
+
+    private static PowerManager.WakeLock acquireCpuWakeLock(Context ctx, long timeoutMs) {
+        try {
+            PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                PowerManager.WakeLock wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "FamPayDetector:SyncLock");
+                wl.setReferenceCounted(false);
+                wl.acquire(timeoutMs);
+                return wl;
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private static void releaseCpuWakeLock(PowerManager.WakeLock wl) {
+        try {
+            if (wl != null && wl.isHeld()) {
+                wl.release();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static WifiManager.WifiLock acquireWifiLock(Context ctx) {
+        try {
+            WifiManager wm = (WifiManager) ctx.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            if (wm != null) {
+                WifiManager.WifiLock lock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "FamPayDetector:WifiLock");
+                lock.setReferenceCounted(false);
+                lock.acquire();
+                return lock;
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private static void releaseWifiLock(WifiManager.WifiLock lock) {
+        try {
+            if (lock != null && lock.isHeld()) {
+                lock.release();
+            }
+        } catch (Exception ignored) {
+        }
     }
 
     private static boolean postToServer(Context ctx, String webhookUrl, String secretKey, JSONObject item) {
@@ -361,10 +424,23 @@ public class FamPayListener extends NotificationListenerService {
         return "Unknown";
     }
 
-    private static void broadcastLog(Context ctx, String msg) {
+    public static void broadcastLog(Context ctx, String msg) {
+        String time = new SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(new Date());
+        String line = "[" + time + "] " + msg;
+
+        synchronized (LOG_LOCK) {
+            SharedPreferences prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            String existing = prefs.getString("saved_logs", "");
+            String updated = existing.isEmpty() ? line : (line + "\n" + existing);
+            if (updated.length() > 4000) {
+                updated = updated.substring(0, 4000);
+            }
+            prefs.edit().putString("saved_logs", updated).apply();
+        }
+
         Intent i = new Intent(ACTION_UI_UPDATE);
         i.setPackage(ctx.getPackageName());
-        i.putExtra("log_msg", msg);
+        i.putExtra("log_msg", line);
         ctx.sendBroadcast(i);
     }
 
