@@ -63,7 +63,7 @@ public class FamPayListener extends NotificationListenerService {
     @Override
     public void onListenerConnected() {
         super.onListenerConnected();
-        broadcastLog(getApplicationContext(), "System: Notification Listener Connected");
+        broadcastLog(getApplicationContext(), "System: Dual Listener (FamApp + super.money) Ready");
         triggerQueueWorker(getApplicationContext());
     }
 
@@ -85,7 +85,7 @@ public class FamPayListener extends NotificationListenerService {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm != null) {
                 NotificationChannel channel = new NotificationChannel(
                         CHANNEL_ID,
-                        "FamPay Payment Detector",
+                        "UPI Payment Detector",
                         NotificationManager.IMPORTANCE_LOW
                 );
                 channel.setShowBadge(false);
@@ -97,8 +97,8 @@ public class FamPayListener extends NotificationListenerService {
                     : new Notification.Builder(this);
 
             Notification notif = builder
-                    .setContentTitle("FamPay Auto-Detector Active")
-                    .setContentText("24/7 Background UPI Listener Running")
+                    .setContentTitle("UPI Auto-Detector Active")
+                    .setContentText("Monitoring FamApp & super.money payments 24/7")
                     .setSmallIcon(android.R.drawable.stat_notify_sync)
                     .setOngoing(true)
                     .build();
@@ -149,21 +149,53 @@ public class FamPayListener extends NotificationListenerService {
         String lowerPkg = pkg.toLowerCase();
         String lower = combined.toLowerCase();
 
-        boolean isFamPackage = lowerPkg.contains("fampay") || lowerPkg.contains("famapp") || lowerPkg.contains("trio");
-        boolean hasFamTag = lower.contains("fampaid");
-        boolean hasMoneySymbol = lower.contains("₹") || lower.contains("rs.") || lower.contains("rs ") || lower.contains("inr");
+        SharedPreferences prefs = getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        boolean famEnabled = prefs.getBoolean("enable_fampay", true);
+        boolean superEnabled = prefs.getBoolean("enable_supermoney", true);
 
-        if (!isFamPackage && !hasFamTag) {
+        boolean isFamApp = lowerPkg.contains("fampay")
+                || lowerPkg.contains("famapp")
+                || lowerPkg.contains("trio")
+                || lower.contains("fampaid");
+
+        boolean isSuperMoney = (lowerPkg.contains("super") && lowerPkg.contains("money"))
+                || lowerPkg.contains("money.super")
+                || lower.contains("super.money");
+
+        if (!isFamApp && !isSuperMoney) {
             return;
         }
 
-        boolean isIncoming = hasFamTag
-                || lower.contains("received")
-                || lower.contains("credited")
-                || lower.contains("paid you")
-                || lower.contains("got ₹")
-                || lower.contains("got rs")
-                || (lower.contains("sent") && hasMoneySymbol);
+        String sourceApp = isSuperMoney ? "super.money" : "FamApp";
+
+        if (isFamApp && !famEnabled) {
+            broadcastLog(getApplicationContext(), "Skipped [FamApp]: Toggle OFF hai");
+            return;
+        }
+        if (isSuperMoney && !superEnabled) {
+            broadcastLog(getApplicationContext(), "Skipped [super.money]: Toggle OFF hai");
+            return;
+        }
+
+        boolean hasMoneySymbol = lower.contains("₹") || lower.contains("rs.") || lower.contains("rs ") || lower.contains("inr");
+        boolean isIncoming = false;
+
+        if (isSuperMoney) {
+            // super.money format: "₹2.00 received from Ritik Kumar Pandit | Deposited in your Canara bank..."
+            boolean isOutgoing = lower.contains("paid to") || lower.contains("sent to") || lower.contains("debited");
+            if (!isOutgoing && (lower.contains("received from") || lower.contains("deposited in your") || lower.contains("credited"))) {
+                isIncoming = true;
+            }
+        } else {
+            // FamApp format: "You got #fampaid | Archana Devi sent ₹3.62"
+            isIncoming = lower.contains("fampaid")
+                    || lower.contains("received")
+                    || lower.contains("credited")
+                    || lower.contains("paid you")
+                    || lower.contains("got ₹")
+                    || lower.contains("got rs")
+                    || (lower.contains("sent") && hasMoneySymbol);
+        }
 
         if (!isIncoming) {
             return;
@@ -171,20 +203,21 @@ public class FamPayListener extends NotificationListenerService {
 
         String amount = extractAmount(combined);
         if (amount.equals("0")) {
-            broadcastLog(getApplicationContext(), "No Amount Found: " + combined);
+            broadcastLog(getApplicationContext(), "No Amount [" + sourceApp + "]: " + combined);
             return;
         }
 
-        String sender = extractSender(text, combined);
-        enqueuePayment(getApplicationContext(), amount, sender, combined, sbn.getPostTime());
+        String sender = extractSender(title, text, combined);
+        enqueuePayment(getApplicationContext(), sourceApp, amount, sender, combined, sbn.getPostTime());
     }
 
-    public static void enqueuePayment(Context ctx, String amount, String sender, String rawText, long timestamp) {
+    public static void enqueuePayment(Context ctx, String sourceApp, String amount, String sender, String rawText, long timestamp) {
         PowerManager.WakeLock tempLock = acquireCpuWakeLock(ctx, 15000L);
         try {
             String eventId = "FP_" + timestamp + "_" + (1000 + new Random().nextInt(9000));
             JSONObject item = new JSONObject();
             item.put("event_id", eventId);
+            item.put("source", sourceApp);
             item.put("amount", amount);
             item.put("sender", sender);
             item.put("raw_text", rawText);
@@ -202,7 +235,7 @@ public class FamPayListener extends NotificationListenerService {
                         .apply();
             }
 
-            broadcastLog(ctx, "CAUGHT ₹" + amount + " from " + sender + " [" + eventId + "]");
+            broadcastLog(ctx, "CAUGHT [" + sourceApp + "] ₹" + amount + " from " + sender);
             triggerQueueWorker(ctx);
         } catch (Exception e) {
             broadcastLog(ctx, "Queue Error: " + e.getMessage());
@@ -340,6 +373,7 @@ public class FamPayListener extends NotificationListenerService {
         try {
             JSONObject payload = new JSONObject();
             payload.put("event_id", item.optString("event_id"));
+            payload.put("source", item.optString("source", "FamApp"));
             payload.put("secret_key", secretKey);
             payload.put("amount", item.optString("amount"));
             payload.put("sender", item.optString("sender"));
@@ -372,7 +406,7 @@ public class FamPayListener extends NotificationListenerService {
             br.close();
 
             if (code >= 200 && code < 300) {
-                broadcastLog(ctx, "SYNCED ₹" + item.optString("amount") + " -> " + resp.toString());
+                broadcastLog(ctx, "SYNCED [" + item.optString("source", "UPI") + "] ₹" + item.optString("amount") + " -> " + resp.toString());
                 return true;
             } else {
                 broadcastLog(ctx, "Server HTTP " + code + ": " + resp.toString());
@@ -404,18 +438,32 @@ public class FamPayListener extends NotificationListenerService {
         return "0";
     }
 
-    private static String extractSender(String text, String combined) {
+    private static String extractSender(String title, String text, String combined) {
+        // 1. super.money title pattern: "₹2.00 received from Ritik Kumar Pandit"
+        if (!title.isEmpty()) {
+            Pattern pTitle = Pattern.compile("received\\s+from\\s+(.+)$", Pattern.CASE_INSENSITIVE);
+            Matcher mTitle = pTitle.matcher(title);
+            if (mTitle.find()) {
+                return mTitle.group(1).trim();
+            }
+        }
+
+        // 2. FamApp text pattern: "Archana Devi sent ₹3.62"
         String target = !text.isEmpty() ? text : combined;
         Pattern p0 = Pattern.compile("^(.+?)\\s+sent\\s+(?:₹|Rs\\.?|INR)", Pattern.CASE_INSENSITIVE);
         Matcher m0 = p0.matcher(target);
         if (m0.find()) {
             return m0.group(1).trim();
         }
-        Pattern p1 = Pattern.compile("from\\s+([A-Za-z0-9 ._-]+)", Pattern.CASE_INSENSITIVE);
-        Matcher m1 = p1.matcher(target);
+
+        // 3. Generic "received from <Name>" stopping before "Deposited"
+        Pattern p1 = Pattern.compile("from\\s+([A-Za-z0-9 ._-]+?)(?:\\s+Deposited|\\s+in\\s+your|$)", Pattern.CASE_INSENSITIVE);
+        Matcher m1 = p1.matcher(combined);
         if (m1.find()) {
             return m1.group(1).trim();
         }
+
+        // 4. "<Name> paid you"
         Pattern p2 = Pattern.compile("^(.+?)\\s+paid\\s+you", Pattern.CASE_INSENSITIVE);
         Matcher m2 = p2.matcher(target);
         if (m2.find()) {
