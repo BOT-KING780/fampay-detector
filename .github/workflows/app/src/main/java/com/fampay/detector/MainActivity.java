@@ -7,6 +7,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
@@ -25,14 +26,12 @@ import android.widget.Toast;
 
 import org.json.JSONArray;
 
-import java.text.SimpleDateFormat;
-import java.util.Date;
-import java.util.Locale;
-
 public class MainActivity extends Activity {
 
     private LinearLayout linearRoot;
     private BroadcastReceiver uiReceiver;
+    private TextView logFeedTv;
+    private TextView[] statValues;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -41,6 +40,13 @@ public class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 21) {
             getWindow().setStatusBarColor(0xFF090D16);
             getWindow().setNavigationBarColor(0xFF090D16);
+        }
+
+        // Android 13+ Foreground Notification visible rakhne ke liye runtime permission
+        if (Build.VERSION.SDK_INT >= 33) {
+            if (checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 101);
+            }
         }
 
         final SharedPreferences prefs = getSharedPreferences(FamPayListener.PREFS_NAME, MODE_PRIVATE);
@@ -95,7 +101,7 @@ public class MainActivity extends Activity {
         statsLp.bottomMargin = (int) (16 * dp);
         statsRow.setLayoutParams(statsLp);
 
-        final TextView[] statValues = new TextView[3];
+        statValues = new TextView[3];
         String[] statLabels = {"CAUGHT", "SYNCED", "QUEUE"};
         int[] statColors = {0xFFFACC15, 0xFF22C55E, 0xFF38BDF8};
 
@@ -297,7 +303,7 @@ public class MainActivity extends Activity {
         logHeader.addView(clearLogTv);
         logCard.addView(logHeader);
 
-        final TextView logFeedTv = new TextView(this);
+        logFeedTv = new TextView(this);
         logFeedTv.setText("Waiting for FamPay payment notifications...");
         logFeedTv.setTextColor(0xFFCBD5E1);
         logFeedTv.setTextSize(12);
@@ -306,21 +312,7 @@ public class MainActivity extends Activity {
         logCard.addView(logFeedTv);
         container.addView(logCard);
 
-        final Runnable refreshStats = new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    int caught = prefs.getInt("stat_caught", 0);
-                    int synced = prefs.getInt("stat_synced", 0);
-                    JSONArray q = new JSONArray(prefs.getString("pending_queue", "[]"));
-                    statValues[0].setText(String.valueOf(caught));
-                    statValues[1].setText(String.valueOf(synced));
-                    statValues[2].setText(String.valueOf(q.length()));
-                } catch (Exception ignored) {
-                }
-            }
-        };
-        refreshStats.run();
+        refreshDashboard(prefs);
 
         saveBtn.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -374,6 +366,7 @@ public class MainActivity extends Activity {
         clearLogTv.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                prefs.edit().putString("saved_logs", "").apply();
                 logFeedTv.setText("Logs cleared.");
             }
         });
@@ -381,14 +374,7 @@ public class MainActivity extends Activity {
         uiReceiver = new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
-                refreshStats.run();
-                String msg = intent.getStringExtra("log_msg");
-                if (msg != null) {
-                    String time = new SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(new Date());
-                    String current = logFeedTv.getText().toString();
-                    if (current.length() > 3500) current = current.substring(0, 3500);
-                    logFeedTv.setText("[" + time + "] " + msg + "\n" + current);
-                }
+                refreshDashboard(prefs);
             }
         };
 
@@ -400,9 +386,30 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void refreshDashboard(SharedPreferences prefs) {
+        try {
+            int caught = prefs.getInt("stat_caught", 0);
+            int synced = prefs.getInt("stat_synced", 0);
+            JSONArray q = new JSONArray(prefs.getString("pending_queue", "[]"));
+            if (statValues != null) {
+                statValues[0].setText(String.valueOf(caught));
+                statValues[1].setText(String.valueOf(synced));
+                statValues[2].setText(String.valueOf(q.length()));
+            }
+            String savedLogs = prefs.getString("saved_logs", "");
+            if (logFeedTv != null) {
+                logFeedTv.setText(savedLogs.isEmpty() ? "Waiting for FamPay payment notifications..." : savedLogs);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
+        SharedPreferences prefs = getSharedPreferences(FamPayListener.PREFS_NAME, MODE_PRIVATE);
+        refreshDashboard(prefs);
+
         String enabled = Settings.Secure.getString(getContentResolver(), "enabled_notification_listeners");
         boolean granted = enabled != null && enabled.contains(getPackageName());
 
