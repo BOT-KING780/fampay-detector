@@ -56,7 +56,7 @@ public class FamPayListener extends NotificationListenerService {
     @Override
     public void onListenerConnected() {
         super.onListenerConnected();
-        broadcastLog(getApplicationContext(), "System: FamPay Listener Connected & Ready");
+        broadcastLog(getApplicationContext(), "System: FamApp Listener Connected & Ready");
         triggerQueueWorker(getApplicationContext());
     }
 
@@ -98,7 +98,10 @@ public class FamPayListener extends NotificationListenerService {
         if (sbn == null) return;
 
         String pkg = sbn.getPackageName();
-        if (pkg == null || !pkg.toLowerCase().contains("fampay")) {
+        if (pkg == null) return;
+
+        String lowerPkg = pkg.toLowerCase();
+        if (!lowerPkg.contains("fampay") && !lowerPkg.contains("famapp")) {
             return;
         }
 
@@ -113,11 +116,6 @@ public class FamPayListener extends NotificationListenerService {
         String combined = (title + " " + text + " " + bigText).trim();
         if (combined.isEmpty()) return;
 
-        String lower = combined.toLowerCase();
-        if (!lower.contains("received") && !lower.contains("credited") && !lower.contains("paid you")) {
-            return;
-        }
-
         String uniqueKey = sbn.getKey() + "_" + sbn.getPostTime();
         synchronized (RECENT_KEYS) {
             if (RECENT_KEYS.contains(uniqueKey)) {
@@ -130,10 +128,28 @@ public class FamPayListener extends NotificationListenerService {
             }
         }
 
-        String amount = extractAmount(combined);
-        if (amount.equals("0")) return;
+        // FamApp ke sabhi payment formats match karega (#fampaid, sent ₹, received, credited, paid you)
+        String lower = combined.toLowerCase();
+        boolean isPayment = lower.contains("fampaid")
+                || lower.contains("received")
+                || lower.contains("credited")
+                || lower.contains("paid you")
+                || lower.contains("got ₹")
+                || lower.contains("got rs")
+                || (lower.contains("sent") && (lower.contains("₹") || lower.contains("rs") || lower.contains("inr")));
 
-        String sender = extractSender(text.isEmpty() ? combined : text);
+        if (!isPayment) {
+            broadcastLog(getApplicationContext(), "Ignored FamApp: " + title + " | " + text);
+            return;
+        }
+
+        String amount = extractAmount(combined);
+        if (amount.equals("0")) {
+            broadcastLog(getApplicationContext(), "No Amount Found: " + combined);
+            return;
+        }
+
+        String sender = extractSender(text, combined);
         enqueuePayment(getApplicationContext(), amount, sender, combined, sbn.getPostTime());
     }
 
@@ -301,7 +317,7 @@ public class FamPayListener extends NotificationListenerService {
         if (m.find()) {
             return m.group(1).replace(",", "");
         }
-        Pattern p2 = Pattern.compile("received\\s+([0-9,]+(?:\\.[0-9]{1,2})?)", Pattern.CASE_INSENSITIVE);
+        Pattern p2 = Pattern.compile("(?:received|sent)\\s+([0-9,]+(?:\\.[0-9]{1,2})?)", Pattern.CASE_INSENSITIVE);
         Matcher m2 = p2.matcher(input);
         if (m2.find()) {
             return m2.group(1).replace(",", "");
@@ -309,14 +325,23 @@ public class FamPayListener extends NotificationListenerService {
         return "0";
     }
 
-    private static String extractSender(String input) {
+    private static String extractSender(String text, String combined) {
+        String target = !text.isEmpty() ? text : combined;
+        // Pattern 1: "Archana Devi sent ₹2.95"
+        Pattern p0 = Pattern.compile("^(.+?)\\s+sent\\s+(?:₹|Rs\\.?|INR)", Pattern.CASE_INSENSITIVE);
+        Matcher m0 = p0.matcher(target);
+        if (m0.find()) {
+            return m0.group(1).trim();
+        }
+        // Pattern 2: "You received ₹50.32 from Rahul"
         Pattern p1 = Pattern.compile("from\\s+([A-Za-z0-9 ._-]+)", Pattern.CASE_INSENSITIVE);
-        Matcher m1 = p1.matcher(input);
+        Matcher m1 = p1.matcher(target);
         if (m1.find()) {
             return m1.group(1).trim();
         }
-        Pattern p2 = Pattern.compile("^([A-Za-z0-9 ._-]+?)\\s+paid\\s+you", Pattern.CASE_INSENSITIVE);
-        Matcher m2 = p2.matcher(input);
+        // Pattern 3: "Rahul paid you ₹50.32"
+        Pattern p2 = Pattern.compile("^(.+?)\\s+paid\\s+you", Pattern.CASE_INSENSITIVE);
+        Matcher m2 = p2.matcher(target);
         if (m2.find()) {
             return m2.group(1).trim();
         }
