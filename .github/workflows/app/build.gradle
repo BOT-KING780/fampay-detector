@@ -3,11 +3,11 @@ plugins {
 }
 
 android {
-    namespace 'com.fampay.detector'
+    namespace 'com.kunal.vpspanel'
     compileSdk 34
 
     defaultConfig {
-        applicationId "com.fampay.detector"
+        applicationId "com.kunal.vpspanel"
         minSdk 23
         targetSdk 34
         versionCode 1
