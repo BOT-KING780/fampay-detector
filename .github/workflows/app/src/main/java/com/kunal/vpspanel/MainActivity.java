@@ -7,7 +7,9 @@ import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -17,12 +19,16 @@ import android.view.View;
 import android.webkit.CookieManager;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -30,10 +36,13 @@ public class MainActivity extends Activity {
 
     private static final String PREFS = "VpsHostPrefs";
     private static final String KEY_URL = "panel_url";
-    private static final String DEFAULT_URL = "http://YOUR_VPS_IP:8088/";
+    private static final String DEFAULT_URL = "https://allyonostation.com/apponly/";
     private static final int FILE_REQ_CODE = 2001;
 
     private WebView webView;
+    private ProgressBar progressBar;
+    private LinearLayout errorOverlay;
+    private TextView errorMsgTv;
     private ValueCallback<Uri[]> fileCallback;
     private SharedPreferences prefs;
 
@@ -44,8 +53,8 @@ public class MainActivity extends Activity {
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
 
         if (Build.VERSION.SDK_INT >= 21) {
-            getWindow().setStatusBarColor(0xFF090D16);
-            getWindow().setNavigationBarColor(0xFF090D16);
+            getWindow().setStatusBarColor(0xFF060A13);
+            getWindow().setNavigationBarColor(0xFF060A13);
         }
 
         if (Build.VERSION.SDK_INT >= 33) {
@@ -59,22 +68,22 @@ public class MainActivity extends Activity {
         float dp = getResources().getDisplayMetrics().density;
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(0xFF090D16);
+        root.setBackgroundColor(0xFF060A13);
 
-        // Slim control bar (URL, Battery, Reload)
+        // Slim native keep-alive strip
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setBackgroundColor(0xFF0F172A);
-        bar.setPadding((int) (10 * dp), (int) (4 * dp), (int) (10 * dp), (int) (4 * dp));
+        bar.setBackgroundColor(0xFF080D1A);
+        bar.setPadding((int) (10 * dp), (int) (2 * dp), (int) (8 * dp), (int) (2 * dp));
 
-        TextView title = new TextView(this);
-        title.setText("● VPS Panel");
-        title.setTextColor(0xFF22C55E);
-        title.setTextSize(12);
-        title.setTypeface(null, Typeface.BOLD);
-        title.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1f));
-        bar.addView(title);
+        TextView badge = new TextView(this);
+        badge.setText("● KEEP-ALIVE");
+        badge.setTextColor(0xFF4ADE80);
+        badge.setTextSize(10.5f);
+        badge.setTypeface(null, Typeface.BOLD);
+        badge.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1f));
+        bar.addView(badge);
 
         Button urlBtn = makeMiniBtn("URL", dp);
         Button batBtn = makeMiniBtn("Battery", dp);
@@ -84,16 +93,30 @@ public class MainActivity extends Activity {
         bar.addView(relBtn);
         root.addView(bar);
 
-        // Fullscreen WebView
+        // Thin loading bar
+        progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progressBar.setLayoutParams(new LinearLayout.LayoutParams(-1, (int) (2.5f * dp)));
+        progressBar.setMax(100);
+        progressBar.setVisibility(View.GONE);
+        root.addView(progressBar);
+
+        // Frame for WebView + Error Overlay
+        FrameLayout frame = new FrameLayout(this);
+        frame.setLayoutParams(new LinearLayout.LayoutParams(-1, 0, 1f));
+
         webView = new WebView(this);
-        webView.setLayoutParams(new LinearLayout.LayoutParams(-1, 0, 1f));
-        webView.setBackgroundColor(0xFF090D16);
+        webView.setLayoutParams(new FrameLayout.LayoutParams(-1, -1));
+        webView.setBackgroundColor(0xFF060A13);
+        webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
 
         WebSettings s = webView.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
         s.setDatabaseEnabled(true);
         s.setAllowFileAccess(true);
+        s.setLoadWithOverviewMode(true);
+        s.setUseWideViewPort(true);
+        s.setCacheMode(WebSettings.LOAD_DEFAULT);
         if (Build.VERSION.SDK_INT >= 21) {
             s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         }
@@ -104,13 +127,90 @@ public class MainActivity extends Activity {
             cm.setAcceptThirdPartyCookies(webView, true);
         }
 
-        webView.setWebViewClient(new WebViewClient());
+        // Error overlay (no ugly white error screen)
+        errorOverlay = new LinearLayout(this);
+        errorOverlay.setOrientation(LinearLayout.VERTICAL);
+        errorOverlay.setGravity(Gravity.CENTER);
+        errorOverlay.setBackgroundColor(0xFF060A13);
+        int ep = (int) (28 * dp);
+        errorOverlay.setPadding(ep, ep, ep, ep);
+        errorOverlay.setVisibility(View.GONE);
+
+        TextView errTitle = new TextView(this);
+        errTitle.setText("Server Connect Nahi Hua");
+        errTitle.setTextColor(0xFFF8FAFC);
+        errTitle.setTextSize(19);
+        errTitle.setTypeface(null, Typeface.BOLD);
+        errTitle.setGravity(Gravity.CENTER);
+        errorOverlay.addView(errTitle);
+
+        errorMsgTv = new TextView(this);
+        errorMsgTv.setText("Check karein ki PM2 mein vps-panel online hai aur internet chalu hai.");
+        errorMsgTv.setTextColor(0xFF94A3B8);
+        errorMsgTv.setTextSize(13);
+        errorMsgTv.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams emp = new LinearLayout.LayoutParams(-1, -2);
+        emp.topMargin = (int) (8 * dp);
+        emp.bottomMargin = (int) (20 * dp);
+        errorMsgTv.setLayoutParams(emp);
+        errorOverlay.addView(errorMsgTv);
+
+        Button retryBtn = new Button(this);
+        retryBtn.setText("Retry Connection");
+        retryBtn.setTextColor(Color.WHITE);
+        retryBtn.setTextSize(14);
+        retryBtn.setTypeface(null, Typeface.BOLD);
+        retryBtn.setAllCaps(false);
+        GradientDrawable rBg = new GradientDrawable();
+        rBg.setColor(0xFF0284C7);
+        rBg.setCornerRadius(12 * dp);
+        retryBtn.setBackground(rBg);
+        retryBtn.setPadding((int) (26 * dp), (int) (12 * dp), (int) (26 * dp), (int) (12 * dp));
+        retryBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                errorOverlay.setVisibility(View.GONE);
+                webView.loadUrl(getCurrentUrl());
+            }
+        });
+        errorOverlay.addView(retryBtn);
+
+        frame.addView(webView);
+        frame.addView(errorOverlay);
+        root.addView(frame);
+        setContentView(root);
+
+        webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                super.onPageFinished(view, url);
+                progressBar.setVisibility(View.GONE);
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest req, WebResourceError err) {
+                super.onReceivedError(view, req, err);
+                if (Build.VERSION.SDK_INT >= 23 && req != null && req.isForMainFrame()) {
+                    errorMsgTv.setText("Error: " + err.getDescription() + "\nCheck vps-panel status & internet.");
+                    errorOverlay.setVisibility(View.VISIBLE);
+                }
+            }
+        });
+
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
-            public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> cb, FileChooserParams params) {
-                if (fileCallback != null) {
-                    fileCallback.onReceiveValue(null);
+            public void onProgressChanged(WebView view, int newProgress) {
+                if (newProgress < 100) {
+                    progressBar.setVisibility(View.VISIBLE);
+                    progressBar.setProgress(newProgress);
+                } else {
+                    progressBar.setVisibility(View.GONE);
                 }
+            }
+
+            @Override
+            public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> cb, FileChooserParams params) {
+                if (fileCallback != null) fileCallback.onReceiveValue(null);
                 fileCallback = cb;
                 try {
                     Intent i = params.createIntent();
@@ -124,14 +224,9 @@ public class MainActivity extends Activity {
             }
         });
 
-        root.addView(webView);
-        setContentView(root);
-
         urlBtn.setOnClickListener(new View.OnClickListener() {
             @Override
-            public void onClick(View v) {
-                showUrlDialog();
-            }
+            public void onClick(View v) { showUrlDialog(); }
         });
 
         batBtn.setOnClickListener(new View.OnClickListener() {
@@ -150,35 +245,38 @@ public class MainActivity extends Activity {
         relBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                errorOverlay.setVisibility(View.GONE);
                 webView.reload();
             }
         });
 
-        String savedUrl = prefs.getString(KEY_URL, DEFAULT_URL);
-        if (savedUrl.contains("YOUR_VPS_IP")) {
-            showUrlDialog();
-        } else {
-            webView.loadUrl(savedUrl);
+        webView.loadUrl(getCurrentUrl());
+    }
+
+    private String getCurrentUrl() {
+        String saved = prefs.getString(KEY_URL, DEFAULT_URL);
+        if (saved == null || saved.trim().isEmpty() || saved.contains("YOUR_VPS_IP")) {
+            return DEFAULT_URL;
         }
+        return saved;
     }
 
     private Button makeMiniBtn(String text, float dp) {
         Button b = new Button(this);
         b.setText(text);
-        b.setTextSize(11);
+        b.setTextSize(10.5f);
         b.setTextColor(0xFFCBD5E1);
         b.setAllCaps(false);
         b.setBackgroundColor(0x00000000);
         b.setPadding((int) (8 * dp), (int) (2 * dp), (int) (8 * dp), (int) (2 * dp));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, (int) (32 * dp));
-        b.setLayoutParams(lp);
+        b.setLayoutParams(new LinearLayout.LayoutParams(-2, (int) (28 * dp)));
         return b;
     }
 
     private void showUrlDialog() {
         final EditText input = new EditText(this);
-        input.setHint("https://pypanel.allyonostation.com/");
-        input.setText(prefs.getString(KEY_URL, ""));
+        input.setHint(DEFAULT_URL);
+        input.setText(getCurrentUrl());
         input.setSingleLine(true);
 
         new AlertDialog.Builder(this)
@@ -194,6 +292,7 @@ public class MainActivity extends Activity {
                         }
                         if (!u.endsWith("/")) u += "/";
                         prefs.edit().putString(KEY_URL, u).apply();
+                        errorOverlay.setVisibility(View.GONE);
                         webView.loadUrl(u);
                     }
                 })
@@ -204,13 +303,9 @@ public class MainActivity extends Activity {
     private void startKeepAlive() {
         try {
             Intent srv = new Intent(this, KeepAliveService.class);
-            if (Build.VERSION.SDK_INT >= 26) {
-                startForegroundService(srv);
-            } else {
-                startService(srv);
-            }
-        } catch (Exception ignored) {
-        }
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(srv);
+            else startService(srv);
+        } catch (Exception ignored) {}
     }
 
     @Override
@@ -245,7 +340,6 @@ public class MainActivity extends Activity {
         if (webView != null && webView.canGoBack()) {
             webView.goBack();
         } else {
-            // App band karne ki jagah background mein bhej dein
             moveTaskToBack(true);
         }
     }
