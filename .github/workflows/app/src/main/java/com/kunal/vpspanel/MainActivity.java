@@ -7,6 +7,7 @@ import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -37,20 +38,33 @@ public class MainActivity extends Activity {
     private static final String PREFS = "VpsHostPrefs";
     private static final String KEY_URL = "panel_url";
     private static final String DEFAULT_URL = "https://allyonostation.com/apponly/";
+    private static final String GEMINI_URL = "https://gemini.google.com/";
     private static final int FILE_REQ_CODE = 2001;
 
-    private WebView webView;
+    private WebView panelWebView;
+    private WebView aiWebView;
+    private FrameLayout panelContainer;
+    private LinearLayout aiContainer;
+    private LinearLayout panelErrorOverlay;
+    private TextView panelErrorMsgTv;
+    private LinearLayout aiErrorOverlay;
+    private TextView aiErrorMsgTv;
     private ProgressBar progressBar;
-    private LinearLayout errorOverlay;
-    private TextView errorMsgTv;
+    private Button dashBtn;
+    private Button aiBtn;
+
     private ValueCallback<Uri[]> fileCallback;
     private SharedPreferences prefs;
+    private float dp;
+    private boolean showingAi = false;
+    private boolean aiLoaded = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        dp = getResources().getDisplayMetrics().density;
 
         if (Build.VERSION.SDK_INT >= 21) {
             getWindow().setStatusBarColor(0xFF060A13);
@@ -65,31 +79,48 @@ public class MainActivity extends Activity {
 
         startKeepAlive();
 
-        float dp = getResources().getDisplayMetrics().density;
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(0xFF060A13);
 
-        // Slim native keep-alive strip
+        // Top native navigation bar: Live dot | Dashboard | AI | spacer | Battery | URL | Reload
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setBackgroundColor(0xFF080D1A);
-        bar.setPadding((int) (10 * dp), (int) (2 * dp), (int) (8 * dp), (int) (2 * dp));
+        bar.setPadding((int) (8 * dp), (int) (6 * dp), (int) (6 * dp), (int) (6 * dp));
 
-        TextView badge = new TextView(this);
-        badge.setText("● KEEP-ALIVE");
-        badge.setTextColor(0xFF4ADE80);
-        badge.setTextSize(10.5f);
-        badge.setTypeface(null, Typeface.BOLD);
-        badge.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1f));
-        bar.addView(badge);
+        View liveDot = new View(this);
+        GradientDrawable dotBg = new GradientDrawable();
+        dotBg.setShape(GradientDrawable.OVAL);
+        dotBg.setColor(0xFF4ADE80);
+        liveDot.setBackground(dotBg);
+        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams((int) (8 * dp), (int) (8 * dp));
+        dotLp.rightMargin = (int) (8 * dp);
+        liveDot.setLayoutParams(dotLp);
+        bar.addView(liveDot);
 
-        Button urlBtn = makeMiniBtn("URL", dp);
-        Button batBtn = makeMiniBtn("Battery", dp);
-        Button relBtn = makeMiniBtn("↻", dp);
-        bar.addView(urlBtn);
+        dashBtn = makePillBtn("Dashboard");
+        LinearLayout.LayoutParams dashLp = new LinearLayout.LayoutParams(-2, (int) (29 * dp));
+        dashLp.rightMargin = (int) (6 * dp);
+        dashBtn.setLayoutParams(dashLp);
+        bar.addView(dashBtn);
+
+        aiBtn = makePillBtn("✦ AI");
+        LinearLayout.LayoutParams aiLp = new LinearLayout.LayoutParams(-2, (int) (29 * dp));
+        aiBtn.setLayoutParams(aiLp);
+        bar.addView(aiBtn);
+
+        View spacer = new View(this);
+        spacer.setLayoutParams(new LinearLayout.LayoutParams(0, 1, 1f));
+        bar.addView(spacer);
+
+        Button batBtn = makeMiniBtn("Battery");
+        Button urlBtn = makeMiniBtn("URL");
+        Button relBtn = makeMiniBtn("↻");
+        relBtn.setTextSize(13f);
         bar.addView(batBtn);
+        bar.addView(urlBtn);
         bar.addView(relBtn);
         root.addView(bar);
 
@@ -97,136 +128,127 @@ public class MainActivity extends Activity {
         progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progressBar.setLayoutParams(new LinearLayout.LayoutParams(-1, (int) (2.5f * dp)));
         progressBar.setMax(100);
+        if (Build.VERSION.SDK_INT >= 21) {
+            progressBar.setProgressTintList(ColorStateList.valueOf(0xFF38BDF8));
+        }
         progressBar.setVisibility(View.GONE);
         root.addView(progressBar);
 
-        // Frame for WebView + Error Overlay
-        FrameLayout frame = new FrameLayout(this);
-        frame.setLayoutParams(new LinearLayout.LayoutParams(-1, 0, 1f));
+        // Main content stack holding both Dashboard and Gemini AI containers
+        FrameLayout contentStack = new FrameLayout(this);
+        contentStack.setLayoutParams(new LinearLayout.LayoutParams(-1, 0, 1f));
 
-        webView = new WebView(this);
-        webView.setLayoutParams(new FrameLayout.LayoutParams(-1, -1));
-        webView.setBackgroundColor(0xFF060A13);
-        webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+        // 1. Dashboard Container
+        panelContainer = new FrameLayout(this);
+        panelContainer.setLayoutParams(new FrameLayout.LayoutParams(-1, -1));
 
-        WebSettings s = webView.getSettings();
-        s.setJavaScriptEnabled(true);
-        s.setDomStorageEnabled(true);
-        s.setDatabaseEnabled(true);
-        s.setAllowFileAccess(true);
-        s.setLoadWithOverviewMode(true);
-        s.setUseWideViewPort(true);
-        s.setCacheMode(WebSettings.LOAD_DEFAULT);
-        if (Build.VERSION.SDK_INT >= 21) {
-            s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
-        }
+        panelWebView = createConfiguredWebView(false);
+        panelContainer.addView(panelWebView, new FrameLayout.LayoutParams(-1, -1));
 
-        CookieManager cm = CookieManager.getInstance();
-        cm.setAcceptCookie(true);
-        if (Build.VERSION.SDK_INT >= 21) {
-            cm.setAcceptThirdPartyCookies(webView, true);
-        }
+        panelErrorOverlay = buildErrorOverlay(
+                "Server Connect Nahi Hua",
+                "Check karein ki PM2 mein vps-panel online hai aur internet chalu hai.",
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        panelErrorOverlay.setVisibility(View.GONE);
+                        panelWebView.loadUrl(getCurrentUrl());
+                    }
+                }
+        );
+        panelErrorMsgTv = (TextView) panelErrorOverlay.getChildAt(1);
+        panelContainer.addView(panelErrorOverlay, new FrameLayout.LayoutParams(-1, -1));
 
-        // Error overlay (no ugly white error screen)
-        errorOverlay = new LinearLayout(this);
-        errorOverlay.setOrientation(LinearLayout.VERTICAL);
-        errorOverlay.setGravity(Gravity.CENTER);
-        errorOverlay.setBackgroundColor(0xFF060A13);
-        int ep = (int) (28 * dp);
-        errorOverlay.setPadding(ep, ep, ep, ep);
-        errorOverlay.setVisibility(View.GONE);
+        // 2. Gemini AI Container
+        aiContainer = new LinearLayout(this);
+        aiContainer.setOrientation(LinearLayout.VERTICAL);
+        aiContainer.setLayoutParams(new FrameLayout.LayoutParams(-1, -1));
+        aiContainer.setBackgroundColor(0xFF060A13);
+        aiContainer.setVisibility(View.GONE);
 
-        TextView errTitle = new TextView(this);
-        errTitle.setText("Server Connect Nahi Hua");
-        errTitle.setTextColor(0xFFF8FAFC);
-        errTitle.setTextSize(19);
-        errTitle.setTypeface(null, Typeface.BOLD);
-        errTitle.setGravity(Gravity.CENTER);
-        errorOverlay.addView(errTitle);
+        LinearLayout aiStrip = new LinearLayout(this);
+        aiStrip.setOrientation(LinearLayout.HORIZONTAL);
+        aiStrip.setGravity(Gravity.CENTER_VERTICAL);
+        aiStrip.setBackgroundColor(0xFF0E1528);
+        aiStrip.setPadding((int) (10 * dp), (int) (4 * dp), (int) (8 * dp), (int) (4 * dp));
 
-        errorMsgTv = new TextView(this);
-        errorMsgTv.setText("Check karein ki PM2 mein vps-panel online hai aur internet chalu hai.");
-        errorMsgTv.setTextColor(0xFF94A3B8);
-        errorMsgTv.setTextSize(13);
-        errorMsgTv.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams emp = new LinearLayout.LayoutParams(-1, -2);
-        emp.topMargin = (int) (8 * dp);
-        emp.bottomMargin = (int) (20 * dp);
-        errorMsgTv.setLayoutParams(emp);
-        errorOverlay.addView(errorMsgTv);
+        TextView aiLabel = new TextView(this);
+        aiLabel.setText("Gemini AI • Login issue ho toh Browser use karein");
+        aiLabel.setTextColor(0xFF94A3B8);
+        aiLabel.setTextSize(10.5f);
+        aiLabel.setSingleLine(true);
+        aiLabel.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1f));
+        aiStrip.addView(aiLabel);
 
-        Button retryBtn = new Button(this);
-        retryBtn.setText("Retry Connection");
-        retryBtn.setTextColor(Color.WHITE);
-        retryBtn.setTextSize(14);
-        retryBtn.setTypeface(null, Typeface.BOLD);
-        retryBtn.setAllCaps(false);
-        GradientDrawable rBg = new GradientDrawable();
-        rBg.setColor(0xFF0284C7);
-        rBg.setCornerRadius(12 * dp);
-        retryBtn.setBackground(rBg);
-        retryBtn.setPadding((int) (26 * dp), (int) (12 * dp), (int) (26 * dp), (int) (12 * dp));
-        retryBtn.setOnClickListener(new View.OnClickListener() {
+        Button openBrowserBtn = makePillBtn("Browser ↗");
+        GradientDrawable brBg = new GradientDrawable();
+        brBg.setColor(0xFF1E293B);
+        brBg.setCornerRadius(12 * dp);
+        brBg.setStroke((int) (1 * dp), 0xFF334155);
+        openBrowserBtn.setBackground(brBg);
+        openBrowserBtn.setTextColor(0xFF38BDF8);
+        openBrowserBtn.setTextSize(10.5f);
+        openBrowserBtn.setLayoutParams(new LinearLayout.LayoutParams(-2, (int) (26 * dp)));
+        openBrowserBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                errorOverlay.setVisibility(View.GONE);
-                webView.loadUrl(getCurrentUrl());
+                openExternalUrl(Uri.parse(GEMINI_URL));
             }
         });
-        errorOverlay.addView(retryBtn);
+        aiStrip.addView(openBrowserBtn);
+        aiContainer.addView(aiStrip);
 
-        frame.addView(webView);
-        frame.addView(errorOverlay);
-        root.addView(frame);
+        FrameLayout aiFrame = new FrameLayout(this);
+        aiFrame.setLayoutParams(new LinearLayout.LayoutParams(-1, 0, 1f));
+
+        aiWebView = createConfiguredWebView(true);
+        aiFrame.addView(aiWebView, new FrameLayout.LayoutParams(-1, -1));
+
+        aiErrorOverlay = buildErrorOverlay(
+                "Gemini AI Load Nahi Hua",
+                "Internet check karein ya upar Browser ↗ se directly kholein.",
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        aiErrorOverlay.setVisibility(View.GONE);
+                        aiWebView.loadUrl(GEMINI_URL);
+                        aiLoaded = true;
+                    }
+                }
+        );
+        aiErrorMsgTv = (TextView) aiErrorOverlay.getChildAt(1);
+        aiFrame.addView(aiErrorOverlay, new FrameLayout.LayoutParams(-1, -1));
+        aiContainer.addView(aiFrame);
+
+        contentStack.addView(panelContainer);
+        contentStack.addView(aiContainer);
+        root.addView(contentStack);
         setContentView(root);
 
-        webView.setWebViewClient(new WebViewClient() {
+        // Button Actions
+        dashBtn.setOnClickListener(new View.OnClickListener() {
             @Override
-            public void onPageFinished(WebView view, String url) {
-                super.onPageFinished(view, url);
-                progressBar.setVisibility(View.GONE);
-            }
-
-            @Override
-            public void onReceivedError(WebView view, WebResourceRequest req, WebResourceError err) {
-                super.onReceivedError(view, req, err);
-                if (Build.VERSION.SDK_INT >= 23 && req != null && req.isForMainFrame()) {
-                    errorMsgTv.setText("Error: " + err.getDescription() + "\nCheck vps-panel status & internet.");
-                    errorOverlay.setVisibility(View.VISIBLE);
+            public void onClick(View v) {
+                if (showingAi) {
+                    showDashboardTab(false);
+                } else {
+                    showDashboardTab(true);
                 }
             }
         });
 
-        webView.setWebChromeClient(new WebChromeClient() {
+        aiBtn.setOnClickListener(new View.OnClickListener() {
             @Override
-            public void onProgressChanged(WebView view, int newProgress) {
-                if (newProgress < 100) {
-                    progressBar.setVisibility(View.VISIBLE);
-                    progressBar.setProgress(newProgress);
-                } else {
-                    progressBar.setVisibility(View.GONE);
-                }
-            }
-
-            @Override
-            public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> cb, FileChooserParams params) {
-                if (fileCallback != null) fileCallback.onReceiveValue(null);
-                fileCallback = cb;
-                try {
-                    Intent i = params.createIntent();
-                    i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
-                    startActivityForResult(i, FILE_REQ_CODE);
-                } catch (Exception e) {
-                    fileCallback = null;
-                    return false;
-                }
-                return true;
+            public void onClick(View v) {
+                showAiTab();
             }
         });
 
         urlBtn.setOnClickListener(new View.OnClickListener() {
             @Override
-            public void onClick(View v) { showUrlDialog(); }
+            public void onClick(View v) {
+                showUrlDialog();
+            }
         });
 
         batBtn.setOnClickListener(new View.OnClickListener() {
@@ -245,12 +267,291 @@ public class MainActivity extends Activity {
         relBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                errorOverlay.setVisibility(View.GONE);
-                webView.reload();
+                if (showingAi) {
+                    aiErrorOverlay.setVisibility(View.GONE);
+                    if (aiLoaded) {
+                        aiWebView.reload();
+                    } else {
+                        aiWebView.loadUrl(GEMINI_URL);
+                        aiLoaded = true;
+                    }
+                } else {
+                    panelErrorOverlay.setVisibility(View.GONE);
+                    panelWebView.reload();
+                }
             }
         });
 
-        webView.loadUrl(getCurrentUrl());
+        updateTabStyles();
+        panelWebView.loadUrl(getCurrentUrl());
+    }
+
+    private WebView createConfiguredWebView(final boolean isAiView) {
+        WebView wv = new WebView(this);
+        wv.setBackgroundColor(0xFF060A13);
+        wv.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+
+        WebSettings s = wv.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);
+        s.setDatabaseEnabled(true);
+        s.setAllowFileAccess(true);
+        s.setLoadWithOverviewMode(true);
+        s.setUseWideViewPort(true);
+        s.setCacheMode(WebSettings.LOAD_DEFAULT);
+        if (Build.VERSION.SDK_INT >= 21) {
+            s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        }
+
+        CookieManager cm = CookieManager.getInstance();
+        cm.setAcceptCookie(true);
+        if (Build.VERSION.SDK_INT >= 21) {
+            cm.setAcceptThirdPartyCookies(wv, true);
+        }
+
+        wv.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
+                if (Build.VERSION.SDK_INT >= 24 && req != null && req.getUrl() != null) {
+                    return handleUrlNavigation(req.getUrl(), isAiView);
+                }
+                return false;
+            }
+
+            @SuppressWarnings("deprecation")
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                return url != null && handleUrlNavigation(Uri.parse(url), isAiView);
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                super.onPageFinished(view, url);
+                if (isAiView == showingAi) {
+                    progressBar.setVisibility(View.GONE);
+                }
+                if (Build.VERSION.SDK_INT >= 21) {
+                    CookieManager.getInstance().flush();
+                }
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest req, WebResourceError err) {
+                super.onReceivedError(view, req, err);
+                if (Build.VERSION.SDK_INT >= 23 && req != null && req.isForMainFrame()) {
+                    if (isAiView) {
+                        aiErrorMsgTv.setText("Error: " + err.getDescription() + "\nInternet check karein ya Browser ↗ dabayein.");
+                        aiErrorOverlay.setVisibility(View.VISIBLE);
+                    } else {
+                        panelErrorMsgTv.setText("Error: " + err.getDescription() + "\nCheck vps-panel status & internet.");
+                        panelErrorOverlay.setVisibility(View.VISIBLE);
+                    }
+                }
+            }
+        });
+
+        wv.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onProgressChanged(WebView view, int newProgress) {
+                if (isAiView != showingAi) return;
+                if (newProgress < 100) {
+                    progressBar.setVisibility(View.VISIBLE);
+                    progressBar.setProgress(newProgress);
+                } else {
+                    progressBar.setVisibility(View.GONE);
+                }
+            }
+
+            @Override
+            public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> cb, FileChooserParams params) {
+                if (fileCallback != null) {
+                    fileCallback.onReceiveValue(null);
+                }
+                fileCallback = cb;
+                try {
+                    Intent i = params.createIntent();
+                    i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                    startActivityForResult(i, FILE_REQ_CODE);
+                } catch (Exception e) {
+                    fileCallback = null;
+                    return false;
+                }
+                return true;
+            }
+        });
+
+        return wv;
+    }
+
+    private boolean handleUrlNavigation(Uri uri, boolean isAiView) {
+        String scheme = uri.getScheme();
+        if (scheme == null || scheme.equals("about") || scheme.equals("data")
+                || scheme.equals("blob") || scheme.equals("javascript")) {
+            return false;
+        }
+        if (!scheme.equals("http") && !scheme.equals("https")) {
+            openExternalUrl(uri);
+            return true;
+        }
+
+        String host = uri.getHost();
+        if (host == null) return false;
+        host = host.toLowerCase();
+
+        if (!isAiView) {
+            if (host.equals("gemini.google.com")) {
+                showAiTab();
+                return true;
+            }
+            if (!host.equals("allyonostation.com") && !host.endsWith(".allyonostation.com")) {
+                openExternalUrl(uri);
+                return true;
+            }
+            return false;
+        } else {
+            if (host.equals("gemini.google.com") || host.equals("google.com")
+                    || host.endsWith(".google.com") || host.endsWith(".gstatic.com")
+                    || host.endsWith(".googleapis.com") || host.endsWith(".googleusercontent.com")) {
+                return false;
+            }
+            openExternalUrl(uri);
+            return true;
+        }
+    }
+
+    private void openExternalUrl(Uri uri) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, uri));
+        } catch (Exception e) {
+            Toast.makeText(getApplicationContext(), "Browser open nahi hua", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void showDashboardTab(boolean loadHome) {
+        showingAi = false;
+        aiContainer.setVisibility(View.GONE);
+        panelContainer.setVisibility(View.VISIBLE);
+        progressBar.setVisibility(View.GONE);
+        updateTabStyles();
+
+        if (loadHome || panelErrorOverlay.getVisibility() == View.VISIBLE) {
+            panelErrorOverlay.setVisibility(View.GONE);
+            panelWebView.loadUrl(getCurrentUrl());
+        }
+    }
+
+    private void showAiTab() {
+        showingAi = true;
+        panelContainer.setVisibility(View.GONE);
+        aiContainer.setVisibility(View.VISIBLE);
+        progressBar.setVisibility(View.GONE);
+        updateTabStyles();
+
+        if (!aiLoaded) {
+            aiErrorOverlay.setVisibility(View.GONE);
+            aiWebView.loadUrl(GEMINI_URL);
+            aiLoaded = true;
+        }
+    }
+
+    private void updateTabStyles() {
+        stylePill(dashBtn, !showingAi, 0xFF0284C7);
+        stylePill(aiBtn, showingAi, 0xFF4F46E5);
+    }
+
+    private void stylePill(Button b, boolean active, int activeColor) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(14 * dp);
+        if (active) {
+            bg.setColor(activeColor);
+            b.setTextColor(Color.WHITE);
+        } else {
+            bg.setColor(0xFF172236);
+            bg.setStroke((int) (1 * dp), 0xFF283652);
+            b.setTextColor(0xFFCBD5E1);
+        }
+        b.setBackground(bg);
+    }
+
+    private LinearLayout buildErrorOverlay(String titleText, String subText, View.OnClickListener retryClick) {
+        LinearLayout overlay = new LinearLayout(this);
+        overlay.setOrientation(LinearLayout.VERTICAL);
+        overlay.setGravity(Gravity.CENTER);
+        overlay.setBackgroundColor(0xFF060A13);
+        int ep = (int) (28 * dp);
+        overlay.setPadding(ep, ep, ep, ep);
+        overlay.setVisibility(View.GONE);
+
+        TextView errTitle = new TextView(this);
+        errTitle.setText(titleText);
+        errTitle.setTextColor(0xFFF8FAFC);
+        errTitle.setTextSize(19);
+        errTitle.setTypeface(null, Typeface.BOLD);
+        errTitle.setGravity(Gravity.CENTER);
+        overlay.addView(errTitle);
+
+        TextView errSub = new TextView(this);
+        errSub.setText(subText);
+        errSub.setTextColor(0xFF94A3B8);
+        errSub.setTextSize(13);
+        errSub.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams emp = new LinearLayout.LayoutParams(-1, -2);
+        emp.topMargin = (int) (8 * dp);
+        emp.bottomMargin = (int) (20 * dp);
+        errSub.setLayoutParams(emp);
+        overlay.addView(errSub);
+
+        Button retryBtn = new Button(this);
+        retryBtn.setText("Retry Connection");
+        retryBtn.setTextColor(Color.WHITE);
+        retryBtn.setTextSize(14);
+        retryBtn.setTypeface(null, Typeface.BOLD);
+        retryBtn.setAllCaps(false);
+        GradientDrawable rBg = new GradientDrawable();
+        rBg.setColor(0xFF0284C7);
+        rBg.setCornerRadius(12 * dp);
+        retryBtn.setBackground(rBg);
+        retryBtn.setPadding((int) (26 * dp), (int) (12 * dp), (int) (26 * dp), (int) (12 * dp));
+        retryBtn.setOnClickListener(retryClick);
+        overlay.addView(retryBtn);
+
+        return overlay;
+    }
+
+    private Button makePillBtn(String text) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setTextSize(11f);
+        b.setTypeface(null, Typeface.BOLD);
+        b.setAllCaps(false);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        b.setPadding((int) (10 * dp), 0, (int) (10 * dp), 0);
+        if (Build.VERSION.SDK_INT >= 21) {
+            b.setStateListAnimator(null);
+        }
+        return b;
+    }
+
+    private Button makeMiniBtn(String text) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setTextSize(10.5f);
+        b.setTextColor(0xFFCBD5E1);
+        b.setAllCaps(false);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        b.setBackgroundColor(0x00000000);
+        b.setPadding((int) (6 * dp), 0, (int) (6 * dp), 0);
+        b.setLayoutParams(new LinearLayout.LayoutParams(-2, (int) (28 * dp)));
+        if (Build.VERSION.SDK_INT >= 21) {
+            b.setStateListAnimator(null);
+        }
+        return b;
     }
 
     private String getCurrentUrl() {
@@ -259,18 +560,6 @@ public class MainActivity extends Activity {
             return DEFAULT_URL;
         }
         return saved;
-    }
-
-    private Button makeMiniBtn(String text, float dp) {
-        Button b = new Button(this);
-        b.setText(text);
-        b.setTextSize(10.5f);
-        b.setTextColor(0xFFCBD5E1);
-        b.setAllCaps(false);
-        b.setBackgroundColor(0x00000000);
-        b.setPadding((int) (8 * dp), (int) (2 * dp), (int) (8 * dp), (int) (2 * dp));
-        b.setLayoutParams(new LinearLayout.LayoutParams(-2, (int) (28 * dp)));
-        return b;
     }
 
     private void showUrlDialog() {
@@ -292,8 +581,7 @@ public class MainActivity extends Activity {
                         }
                         if (!u.endsWith("/")) u += "/";
                         prefs.edit().putString(KEY_URL, u).apply();
-                        errorOverlay.setVisibility(View.GONE);
-                        webView.loadUrl(u);
+                        showDashboardTab(true);
                     }
                 })
                 .setNegativeButton("Cancel", null)
@@ -305,7 +593,8 @@ public class MainActivity extends Activity {
             Intent srv = new Intent(this, KeepAliveService.class);
             if (Build.VERSION.SDK_INT >= 26) startForegroundService(srv);
             else startService(srv);
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+        }
     }
 
     @Override
@@ -337,10 +626,18 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        if (webView != null && webView.canGoBack()) {
-            webView.goBack();
+        if (showingAi) {
+            if (aiWebView != null && aiWebView.canGoBack()) {
+                aiWebView.goBack();
+            } else {
+                showDashboardTab(false);
+            }
         } else {
-            moveTaskToBack(true);
+            if (panelWebView != null && panelWebView.canGoBack()) {
+                panelWebView.goBack();
+            } else {
+                moveTaskToBack(true);
+            }
         }
     }
 }
